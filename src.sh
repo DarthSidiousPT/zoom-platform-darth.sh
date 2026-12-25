@@ -25,6 +25,8 @@ PROTON_GE_LATEST_URL="https://github.com/GloriousEggroll/proton-ge-custom/releas
 ZOOM_PROTONPATH=''
 OPT_GE_PROTON=''
 OPT_UMU_PROTON=0
+OPT_STEAM='' # add, no, or empty to decide by the system
+STEAM_BY_HAND='To add it by hand, in Steam go to "Games" -> "Add a Non-Steam Game to My Library".'
 RESTORE_PROTON=''
 ARGS_GIVEN=0
 NL='
@@ -1355,8 +1357,8 @@ ge_unavailable() {
     if [ -n "$2" ]; then
         fatal_error "$1${NL}This game's prefix was made with $2, so it can't be moved to UMU-Proton. Try again when the connection is back." "GE-Proton"
     fi
-    if [ "$ARGS_GIVEN" -eq 1 ]; then
-        fatal_error "$1${NL}Run again with --umu-proton to install with UMU-Proton instead." "GE-Proton"
+    if [ "$ARGS_GIVEN" -eq 1 ] || is_steamos; then
+        fatal_error "$1${NL}Try again later, or run again with --umu-proton to install with UMU-Proton instead." "GE-Proton"
     fi
     ask_continue "GE-Proton isn't available" "$1${NL}Continue to install this game with UMU-Proton instead? Cancel stops here and nothing is created." || {
         log_error "Cancelled: no GE-Proton."
@@ -1690,6 +1692,446 @@ EOL
     return 1
 }
 
+is_steamos() {
+    grep -q -E '^ID="?steamos"?$' "${ZOOM_OS_RELEASE:-/etc/os-release}" 2> /dev/null
+}
+
+steam_shortcuts_py() {
+    cat <<'PYEOF'
+import glob, os, shutil, struct, subprocess, sys, time, zlib
+from urllib.parse import quote
+
+HOME = os.path.expanduser('~')
+PROC = os.environ.get('ZOOM_PROC_DIR') or '/proc'
+UNIT = 'app-steam@autostart.service'
+
+
+class Failed(Exception):
+    pass
+
+
+def parse(data, i=0):
+    items = []
+    while i < len(data):
+        kind = data[i]
+        i += 1
+        if kind == 8:
+            return items, i
+        end = data.index(b'\0', i)
+        key, i = data[i:end], end + 1
+        if kind == 0:
+            value, i = parse(data, i)
+        elif kind == 1:
+            end = data.index(b'\0', i)
+            value, i = data[i:end], end + 1
+        elif kind in (2, 3, 7):
+            size = 8 if kind == 7 else 4
+            value, i = data[i:i + size], i + size
+        else:
+            raise ValueError('unknown type')
+        items.append((kind, key, value))
+    raise ValueError('truncated')
+
+
+def dump(items):
+    out = b''
+    for kind, key, value in items:
+        out += bytes([kind]) + key + b'\0'
+        if kind == 0:
+            out += dump(value) + b'\x08'
+        elif kind == 1:
+            out += value + b'\0'
+        else:
+            out += value
+    return out
+
+
+def load(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, 'rb') as f:
+        data = f.read()
+    if not data:
+        return []
+    try:
+        root, end = parse(data)
+        # Writing is only safe when the untouched file comes out identical
+        if end != len(data) or dump(root) + b'\x08' != data:
+            raise ValueError('differs')
+        if len(root) != 1 or root[0][0] != 0 or root[0][1].lower() != b'shortcuts':
+            raise ValueError('no shortcuts')
+    except (ValueError, IndexError):
+        raise Failed("%s isn't in a format that can be safely rewritten" % path)
+    return [value for kind, _, value in root[0][2]]
+
+
+def save(path, entries):
+    body = [(0, str(i).encode(), e) for i, e in enumerate(entries)]
+    tmp = path + '.zoom-tmp'
+    with open(tmp, 'wb') as f:
+        f.write(dump([(0, b'shortcuts', body)]) + b'\x08')
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
+        shutil.copy2(path, path + '.zoom-backup')
+    os.replace(tmp, path)
+
+
+def field(entry, name):
+    for kind, key, value in entry:
+        if kind == 1 and key.lower() == name:
+            return os.fsdecode(value)
+    return ''
+
+
+def unquote(value):
+    return value[1:-1] if len(value) > 1 and value[0] == value[-1] == '"' else value
+
+
+def steam_root():
+    forced = os.environ.get('ZOOM_STEAM_ROOT')
+    paths = [forced] if forced else [HOME + p for p in ('/.steam/steam', '/.steam/root', '/.local/share/Steam')]
+    for path in paths:
+        if os.path.isdir(path + '/userdata'):
+            return path
+    if os.path.isdir(HOME + '/.var/app/com.valvesoftware.Steam'):
+        raise Failed("the Steam Flatpak can't start these games")
+    raise Failed('no Steam library was found, has Steam been signed in to?')
+
+
+def vdf_files(root):
+    files = []
+    for user in sorted(glob.glob(glob.escape(root) + '/userdata/*')):
+        name = os.path.basename(user)
+        if name.isdigit() and name != '0' and os.path.isdir(user + '/config'):
+            files.append(user + '/config/shortcuts.vdf')
+    if not files:
+        raise Failed('no Steam account was found, has Steam been signed in to?')
+    return files
+
+
+def read_file(path, mode='rb'):
+    try:
+        with open(path, mode) as f:
+            return f.read()
+    except OSError:
+        return b'' if 'b' in mode else ''
+
+
+def steam_pid():
+    # steam.pid stays behind after Steam closes, so the process has to be checked too
+    pid = read_file(HOME + '/.steam/steam.pid', 'r').strip()
+    if pid.isdigit() and read_file('%s/%s/comm' % (PROC, pid), 'r').strip() == 'steam':
+        return pid
+    try:
+        found = subprocess.run(['pgrep', '-x', 'steam'], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, universal_newlines=True).stdout.split()
+    except OSError:
+        return ''
+    return found[0] if found else ''
+
+
+def game_running():
+    for path in glob.glob(PROC + '/[0-9]*/cmdline'):
+        args = read_file(path).split(b'\0')
+        if len(args) > 1 and os.path.basename(args[0]) == b'reaper' and args[1] == b'SteamLaunch':
+            return True
+    return False
+
+
+def desktop_entry(path):
+    values = {}
+    with open(path, encoding='utf-8', errors='surrogateescape') as f:
+        for line in f:
+            key, sep, value = line.rstrip('\n').partition('=')
+            if sep:
+                values.setdefault(key, value)
+    return values
+
+
+def new_entry(name, exe, icon, desktop):
+    exe_q = '"%s"' % exe
+    appid = zlib.crc32(os.fsencode(exe_q + name)) | 0x80000000
+
+    def text(key, value):
+        return (1, key.encode(), os.fsencode(value))
+
+    def number(key, value):
+        return (2, key.encode(), struct.pack('<I', value))
+
+    return [number('appid', appid), text('appname', name), text('exe', exe_q),
+            text('StartDir', os.path.dirname(exe) + '/'), text('icon', icon),
+            text('ShortcutPath', desktop), text('LaunchOptions', ''), number('IsHidden', 0),
+            number('AllowDesktopConfig', 1), number('AllowOverlay', 1), number('OpenVR', 0),
+            number('Devkit', 0), text('DevkitGameID', ''), number('DevkitOverrideAppID', 0),
+            number('LastPlayTime', 0), text('FlatpakAppID', ''), text('sortas', ''), (0, b'tags', [])]
+
+
+def present(files, exe):
+    return any(unquote(field(e, b'exe')) == exe for path in files for e in load(path))
+
+
+def add_live(files, desktop, exe):
+    if not shutil.which('steam'):
+        raise Failed("Steam is running, but the steam command wasn't found")
+    # Steam only accepts a local path in the link while this file exists
+    with open('/tmp/addnonsteamgamefile', 'a'):
+        pass
+    url = 'steam://addnonsteamgame/' + quote(desktop, safe='')
+    try:
+        subprocess.run(['steam', url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20)
+    except subprocess.TimeoutExpired:
+        pass
+    # The link gives no answer: only the file says whether it worked
+    for _ in range(50):
+        try:
+            if present(files, exe):
+                return
+        except Failed:
+            pass
+        time.sleep(0.2)
+    raise Failed("Steam didn't add it")
+
+
+def add(desktops):
+    for desktop in desktops:
+        name = os.path.basename(desktop)[:-len('.desktop')]
+        try:
+            values = desktop_entry(desktop)
+            name = values.get('Name', name)
+            exe = unquote(values['Exec'])
+            files = vdf_files(steam_root())
+            running = steam_pid()
+            missing = [p for p in files if not present([p], exe)]
+            if not missing or (running and len(missing) < len(files)):
+                report('present', name)
+                continue
+            if running:
+                add_live(files, desktop, exe)
+            else:
+                for path in missing:
+                    save(path, load(path) + [new_entry(name, exe, values.get('Icon', ''), desktop)])
+            report('added', name)
+        except Failed as e:
+            report('failed', name, str(e))
+        except (OSError, KeyError) as e:
+            report('failed', name, str(e))
+
+
+def ours(entry, needles):
+    values = [field(entry, b'exe'), field(entry, b'launchoptions'), field(entry, b'shortcutpath')]
+    return any(needle in value for needle in needles for value in values)
+
+
+def matching(needles):
+    names = []
+    for path in vdf_files(steam_root()):
+        for entry in load(path):
+            name = field(entry, b'appname')
+            if ours(entry, needles) and name not in names:
+                names.append(name)
+    return names
+
+
+def edit(needles):
+    for path in vdf_files(steam_root()):
+        entries = load(path)
+        keep = [e for e in entries if not ours(e, needles)]
+        if len(keep) != len(entries):
+            save(path, keep)
+
+
+def start_steam(silent):
+    args = ['-silent'] if silent else []
+    # Steam started outside its own unit makes KDE ask to share the screen with an unknown application
+    # restart, not start: the unit can still be stopping after Steam has gone, and start would then do nothing
+    attempts = [['systemctl', '--user', 'restart', UNIT],
+                ['systemd-run', '--user', '--quiet', '--collect',
+                 '--unit=app-steam@zoom%d' % os.getpid(), 'steam'] + args]
+    for command in attempts:
+        try:
+            if command[0] == 'systemctl':
+                subprocess.run(['systemctl', '--user', 'reset-failed', UNIT], stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        # A unit whose start condition fails still reports success, so look for Steam itself
+        if done.returncode == 0:
+            for _ in range(60):
+                if steam_pid():
+                    return
+                time.sleep(0.5)
+    try:
+        subprocess.Popen(['steam'] + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        print("Start Steam again yourself.", file=sys.stderr)
+
+
+def remove_now(needles):
+    pid = steam_pid()
+    if not pid:
+        edit(needles)
+        return
+    environ = read_file('%s/%s/environ' % (PROC, pid)).split(b'\0')
+    if b'XDG_CURRENT_DESKTOP=gamescope' in environ:
+        raise Failed('Steam is in Game Mode')
+    silent = b'-silent' in read_file('%s/%s/cmdline' % (PROC, pid)).split(b'\0')
+    try:
+        subprocess.run(['steam', '-shutdown'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for _ in range(60):
+        if not steam_pid():
+            break
+        time.sleep(0.5)
+    else:
+        raise Failed("Steam didn't close")
+    try:
+        edit(needles)
+    finally:
+        start_steam(silent)
+
+
+def wait_then_remove(guard, needles):
+    log = HOME + '/.cache/zoom-platform/steam-remove.log'
+    try:
+        while game_running():
+            time.sleep(float(os.environ.get('ZOOM_STEAM_WAIT') or 5))
+        # Installed again while waiting: those entries are wanted
+        if not os.path.exists(guard):
+            remove_now(needles)
+    except Exception as e:
+        with open(log, 'a') as f:
+            f.write('%s: %s\n' % (time.ctime(), e))
+
+
+def wait_in_background(guard, needles):
+    # A service of its own: SteamOS kills whatever a login session leaves behind, even after setsid
+    cache = HOME + '/.cache/zoom-platform'
+    os.makedirs(cache, exist_ok=True)
+    with open('/proc/self/cmdline', 'rb') as f:
+        program = os.fsdecode(f.read().split(b'\0')[3])
+    script = '%s/steam-remove-%d.py' % (cache, os.getpid())
+    with open(script, 'w') as f:
+        f.write(program.rsplit('main(sys.argv[1:])', 1)[0])
+        f.write('os.unlink(__file__)\nmain(%r)\n' % (['wait', guard] + needles))
+    command = ['systemd-run', '--user', '--quiet', '--collect', '--unit=zoom-steam-remove-%d' % os.getpid()]
+    command += ['--setenv=%s=%s' % (k, os.environ[k]) for k in
+                ('HOME', 'ZOOM_PROC_DIR', 'ZOOM_STEAM_ROOT', 'ZOOM_STEAM_WAIT') if k in os.environ]
+    command += [sys.executable, '-I', script]
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        done = None
+    if not done or done.returncode:
+        os.unlink(script)
+        raise Failed("couldn't wait for the running game to close")
+
+
+def remove(guard, needles):
+    names = []
+    try:
+        names = matching(needles)
+        if not names:
+            return
+        if steam_pid() and game_running():
+            wait_in_background(guard, needles)
+            for name in names:
+                report('deferred', name)
+            return
+        remove_now(needles)
+        for name in names:
+            report('removed', name)
+    except (Failed, OSError) as e:
+        for name in names or ['?']:
+            report('failed', name, str(e))
+
+
+def report(*parts):
+    line = '\t'.join(p.replace('\t', ' ').replace('\n', ' ') for p in parts)
+    sys.stdout.buffer.write(os.fsencode(line) + b'\n')
+    sys.stdout.flush()
+
+
+def main(argv):
+    command, args = argv[0], argv[1:]
+    if command == 'add':
+        add(args)
+    elif command == 'list':
+        try:
+            for name in matching(args):
+                report(name)
+        except (Failed, OSError):
+            pass
+    elif command == 'running':
+        sys.exit(0 if steam_pid() else 1)
+    elif command == 'remove':
+        remove(args[0], args[1:])
+    elif command == 'wait':
+        wait_then_remove(args[0], args[1:])
+
+
+main(sys.argv[1:])
+PYEOF
+}
+
+steam_shortcuts() {
+    python3 -I -c "$(steam_shortcuts_py)" "$@" < /dev/null
+}
+
+add_launchers_to_steam() {
+    case $OPT_STEAM in
+        no)
+            log_info "Steam: not added (--no-add-to-steam)."
+            return
+            ;;
+        '')
+            if ! is_steamos; then
+                log_info "Steam: not added. This isn't SteamOS; use --add-to-steam to add it. $STEAM_BY_HAND"
+                return
+            fi
+            ;;
+    esac
+    if [ "$CREATE_DESKTOP_ENTRIES" -ne 1 ]; then
+        log_warning "Steam: not added, desktop entries were not created. $STEAM_BY_HAND"
+        return
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_warning "Steam: not added, python3 is missing. $STEAM_BY_HAND"
+        return
+    fi
+
+    set --
+    while IFS='|' read -r _ _as_name; do
+        [ -n "$_as_name" ] && [ -f "$APPLICATIONS_PATH/$_as_name.desktop" ] && set -- "$@" "$APPLICATIONS_PATH/$_as_name.desktop"
+    done <<EOL
+$LAUNCHER_MAP
+EOL
+    if [ $# -eq 0 ]; then
+        log_info "Steam: nothing new to add."
+        return
+    fi
+
+    if ! _as_out=$(steam_shortcuts add "$@"); then
+        log_warning "Steam: couldn't add the game. $STEAM_BY_HAND"
+    fi
+    _as_tab=$(printf '\t')
+    while IFS="$_as_tab" read -r _as_status _as_title _as_why; do
+        case $_as_status in
+            added) log_info "Steam: added \"$_as_title\" to your library." ;;
+            present) log_info "Steam: \"$_as_title\" is already in your library." ;;
+            failed) log_warning "Steam: couldn't add \"$_as_title\" ($_as_why). $STEAM_BY_HAND" ;;
+        esac
+    done <<EOL
+$_as_out
+EOL
+}
+
 write_uninstaller() {
     _wu_groups=$1
 
@@ -1732,6 +2174,9 @@ EOL
         printf "PROTON_NOTE='%s'\n" "$(quote_sq "$PROTON_NOTE")"
         printf "ZOOM_GUID='%s'\n" "$(quote_sq "$ZOOM_GUID")"
         printf "INSTALL_PATH='%s'\n" "$(quote_sq "$INSTALL_PATH")"
+        printf 'steam_shortcuts_py() {\n    cat <<'\''PYEOF'\''\n'
+        steam_shortcuts_py
+        printf 'PYEOF\n}\n'
         # Everything below is static, so the heredoc is quoted
         cat <<'EOL'
 uninstall_usage() {
@@ -1741,6 +2186,15 @@ uninstall_usage() {
     printf '  --remove-unused-proton   Also remove the GE-Proton version this game uses, without\n'
     printf '                           asking, when no other game uses it.\n'
     printf '  -h, --help               Show this help.\n'
+    printf '\nOn SteamOS nothing is asked: the game and its unused GE-Proton version are removed.\n'
+}
+
+is_steamos() {
+    grep -q -E '^ID="?steamos"?$' "${ZOOM_OS_RELEASE:-/etc/os-release}" 2> /dev/null
+}
+
+steam_shortcuts() {
+    python3 -I -c "$(steam_shortcuts_py)" "$@" < /dev/null
 }
 
 _opt_yes=0
@@ -1956,6 +2410,27 @@ if [ -d "$LAUNCH_SCRIPTS_PATH/$ZOOM_GUID" ]; then
 "
 fi
 
+_steam_names=''
+if command -v python3 > /dev/null 2>&1; then
+    set -- "$LAUNCH_SCRIPTS_PATH/$ZOOM_GUID/"
+    while IFS= read -r _group; do
+        [ -n "$_group" ] && set -- "$@" "$APPLICATIONS_ROOT/$_group/"
+    done <<GRPEOF
+$ICON_GROUPS
+GRPEOF
+    _steam_names=$(steam_shortcuts list "$@")
+fi
+if [ -n "$_steam_names" ]; then
+    _steam_note=''
+    steam_shortcuts running && _steam_note=' (Steam will restart)'
+    while IFS= read -r _sn; do
+        _preview="$_preview$(printf '  %-17s%s%s' 'Steam entry' "$_sn" "$_steam_note")
+"
+    done <<STEOF
+$_steam_names
+STEOF
+fi
+
 _proton_name=''
 _pn=''
 if [ -f "$INSTALL_PATH/drive_c/zoom_proton" ]; then
@@ -1971,6 +2446,13 @@ if [ -n "$_proton_name" ]; then
     _du_kb=$(du -sk "$PROTON_COMPAT_DIR/$_proton_name" 2>/dev/null | cut -f1)
     _proton_mb=$(( ${_du_kb:-0} / 1024 ))
     _proton_label=${_proton_name%-x86_64}
+fi
+
+_steamos=0
+if is_steamos; then
+    _steamos=1
+    _opt_yes=1
+    [ -n "$_proton_name" ] && _opt_remove_proton=1
 fi
 
 if [ -z "$_preview" ]; then
@@ -1992,7 +2474,9 @@ if [ -n "$_proton_name" ]; then
         printf 'You will be asked separately about %s (%s MB), which no other game uses.\n' "$_proton_label" "$_proton_mb"
     fi
 fi
-if [ "$_opt_yes" -eq 1 ]; then
+if [ "$_steamos" -eq 1 ]; then
+    :
+elif [ "$_opt_yes" -eq 1 ]; then
     printf 'Continue? [y/N] y (--yes)\n'
 else
     printf 'Continue? [y/N] '
@@ -2056,6 +2540,24 @@ GRPEOF
 
 [ -d "$LAUNCH_SCRIPTS_PATH/$ZOOM_GUID" ] && remove_item "${LAUNCH_SCRIPTS_PATH:?}/$ZOOM_GUID"
 
+if [ -n "$_steam_names" ]; then
+    _steam_out=$(steam_shortcuts remove "$LAUNCH_SCRIPTS_PATH/$ZOOM_GUID" "$@")
+    [ -n "$_steam_out" ] || _steam_out=$(printf 'failed\t%s\tunexpected error' "$_steam_names" | head -n 1)
+    _tab=$(printf '\t')
+    while IFS="$_tab" read -r _st_status _st_name _st_why; do
+        case $_st_status in
+            removed) printf '  %sremoved%s  Steam entry "%s"\n' "$_c_ok" "$_c_off" "$_st_name" ;;
+            deferred) printf '  %squeued%s   Steam entry "%s" will be removed when the running game closes.\n' "$_c_warn" "$_c_off" "$_st_name" ;;
+            failed)
+                printf '  %sFAILED%s   Steam entry "%s" (%s). In Steam: right-click it, Manage, Remove non-Steam game.\n' "$_c_err" "$_c_off" "$_st_name" "$_st_why"
+                _failures=$((_failures + 1))
+                ;;
+        esac
+    done <<STEOF
+$_steam_out
+STEOF
+fi
+
 [ -e "$INSTALL_PATH" ] && remove_item "$INSTALL_PATH"
 
 if [ -n "$_proton_name" ] && [ -d "$PROTON_COMPAT_DIR/$_proton_name" ]; then
@@ -2114,6 +2616,9 @@ Options:
                        Install with this GE-Proton version (like GE-Proton11-7)
                        instead of the latest one.
       --umu-proton     Install with UMU-Proton instead of GE-Proton.
+      --add-to-steam   Add the game to your Steam library. Done by default on SteamOS.
+      --no-add-to-steam
+                       Do not add the game to Steam, not even on SteamOS.
       --restore-proton DEST
                        Download again the GE-Proton version the game in DEST runs
                        on, if it was deleted. Installs nothing else.
@@ -2138,6 +2643,7 @@ Note:
     base game was installed in.
   - If you tick "Create a desktop shortcut" during setup, Desktop entries will be
     placed in: %s
+    The box starts ticked, except on SteamOS.
 
 Source & issues: %s
 ' "$DESKTOP_DIR" "$REPO_PATH"
@@ -2149,7 +2655,7 @@ GUID_INSTALLER=""
 REMOVE_UNUSED_PROTON=0
 ASSUME_YES=0
 
-options=$(getopt -o hvi:d:o:g:y --long help,version,installer:,dest:,output:,guid:,remove-unused-proton,yes,ge-proton:,umu-proton,restore-proton: -n 'zoom-platform-darth.sh' -- "$@")
+options=$(getopt -o hvi:d:o:g:y --long help,version,installer:,dest:,output:,guid:,remove-unused-proton,yes,ge-proton:,umu-proton,restore-proton:,add-to-steam,no-add-to-steam -n 'zoom-platform-darth.sh' -- "$@")
 
 eval set -- "$options"
 
@@ -2189,6 +2695,16 @@ while true; do
         ;;
     --umu-proton )
         OPT_UMU_PROTON=1
+        shift
+        ;;
+    --add-to-steam | --no-add-to-steam )
+        _opt=no
+        [ "$1" = --add-to-steam ] && _opt=add
+        if [ -n "$OPT_STEAM" ] && [ "$OPT_STEAM" != "$_opt" ]; then
+            log_error "--add-to-steam and --no-add-to-steam can't be used together."
+            exit 2
+        fi
+        OPT_STEAM=$_opt
         shift
         ;;
     --restore-proton )
@@ -2261,8 +2777,8 @@ if [ "$REMOVE_UNUSED_PROTON" -eq 1 ]; then
     done <<EOL
 $_rp_list
 EOL
-    if [ "$ASSUME_YES" -eq 1 ]; then
-        printf 'Removing them (--yes).\n'
+    if [ "$ASSUME_YES" -eq 1 ] || is_steamos; then
+        printf 'Removing them.\n'
     else
         # The terminal itself, so this also works when the script is piped into sh
         printf 'Remove them? [y/N] '
@@ -2481,10 +2997,18 @@ fetch_game_fix_zip # the zip of the [files] section, checked now so a bad one sh
 
 mkdir -p "$INSTALL_PATH/drive_c"
 [ "$GAME_GUID_FROM" = installer ] || printf '%s\n' "$ZOOM_GUID" > "$INSTALL_PATH/drive_c/zoom_guid"
+# SteamOS: the desktop shortcut box starts unticked, since the game is in Steam
+_inf_tasks='Tasks=desktopicon'
+_merge_tasks=''
+if is_steamos; then
+    _inf_tasks=''
+    _merge_tasks='/MERGETASKS=!desktopicon'
+fi
+
 cat >"$INSTALL_PATH/drive_c/zoom_installer.inf" <<EOL
 [Setup]
 Lang=english
-Tasks=desktopicon
+$_inf_tasks
 DisableWelcomePage=yes
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -2519,6 +3043,7 @@ umu_launch "$INPUT_INSTALLER" \
     /NORESTART \
     /SP- \
     /LOADINF=C:\\zoom_installer.inf \
+    ${_merge_tasks:+"$_merge_tasks"} \
     /LOG=C:\\zoom_installer.log \
     /ZOOMINSTALLERGUID="$ZOOM_GUID" &
 
@@ -2688,8 +3213,9 @@ $LAUNCHER_MAP
 EOL
     printf "\n"
     log_info "Installation complete! You can now launch your games from the applications launcher."
-    log_info "To add to your Steam library, from within Steam go to \"Games\" -> \"Add a Non-Steam Game to My Library\" then select it from the popup."
+    add_launchers_to_steam
 else
     printf "\n"
     log_info "Installation complete! Desktop entry creation was skipped, the launch scripts are in \"$ZOOM_SHORTCUTS_PATH\""
+    add_launchers_to_steam
 fi
