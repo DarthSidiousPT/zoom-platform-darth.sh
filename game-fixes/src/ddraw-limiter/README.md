@@ -6,7 +6,7 @@ It is a proxy: it loads Wine's own ddraw, hands every call to it, and only waits
 
 ## Status
 
-Tried by hand on UMU-Proton with the e-Racer base game and the Track Pack DLC, on a 60 Hz and a 75 Hz screen. It holds a steady 60 FPS in both. Without it, the game runs at the screen's rate (75 FPS at 75 Hz). It is not used by the script yet: nothing installs this file for you.
+Tried by hand with the e-Racer base game and the Track Pack DLC, on a 60 Hz and a 75 Hz screen. It holds a steady 60 FPS in both. Without it, the game runs at the screen's rate (75 FPS at 75 Hz). Since v1.5.2, `zoom-platform-darth.sh` installs it for you along with the other e-Racer fixes. These tests were done before new installs moved to GE-Proton, and the frame rate hasn't been measured on it yet.
 
 On a screen that is not 60 Hz the picture can't be perfectly smooth, because 60 frames don't fit evenly into the refreshes. With vsync on (the default) it looks better than with vsync off, at the cost of slightly more input lag.
 
@@ -14,7 +14,7 @@ It is untested on Windows. The game's folder already has DDrawCompat there, and 
 
 ## Build
 
-You need mingw-w64 (on Debian/Ubuntu: `gcc-mingw-w64-i686`).
+You need mingw-w64 and `zip` (on Debian/Ubuntu: `gcc-mingw-w64-i686` and `zip`).
 
 ```sh
 sh build.sh [OUTPUT_DIR]
@@ -22,7 +22,7 @@ sh build.sh [OUTPUT_DIR]
 
 This writes `ddraw-limiter.zip` to `OUTPUT_DIR` (`./out` by default) and prints its SHA-512. The zip holds `ddraw.dll`, `ddraw-darth.ini` and the license. The DLL is 32-bit because e-Racer is.
 
-The build is reproducible: the same source and the same compiler give the same bytes, whatever the time, folder or time zone. Another compiler version can give a different DLL, so the zip in `game-fixes/files/` is the one the script checks.
+The build is reproducible: the same source and the same compiler give the same bytes, whatever the time, folder or time zone. Another compiler version can give a different DLL. The script now downloads `eracer-fixes-1.0.zip` from `game-fixes/files/`, which holds this DLL and the gamepad files. `build.sh` only makes the limiter part.
 
 ## Settings
 
@@ -44,14 +44,17 @@ The game reads the file once, when it starts. `vsync = off` only stops the game 
 
 ## Try it by hand
 
+If the script installed the game, the Wine override is already set, so you only need to copy the DLL. A DLC install or a reinstall puts the released DLL back.
+
 1. Copy the original `ddraw.dll` from the game folder somewhere safe, then put the new `ddraw.dll` (and, if you want to change the settings, `ddraw-darth.ini`) from the zip in its place.
-2. Tell Wine to use the file in the game folder:
+2. For a game installed some other way, tell Wine to use the file in the game folder. Set `WINEPREFIX` to the game's prefix and `PROTONPATH` to the Proton that made it. Otherwise umu may run a different Proton and break the prefix.
 
    ```sh
-   umu-run reg add 'HKCU\Software\Wine\DllOverrides' /v ddraw /d native,builtin /f
+   WINEPREFIX="/path/to/prefix" PROTONPATH="/path/to/proton" GAMEID=zoominstall \
+     umu-run reg add 'HKCU\Software\Wine\DllOverrides' /v ddraw /d native,builtin /f
    ```
 
-To go back, copy the original `ddraw.dll` over ours and delete the override (`reg delete 'HKCU\Software\Wine\DllOverrides' /v ddraw /f`).
+To go back on a game the script installed, copy `ddraw.dll.orig` over `ddraw.dll` and leave the override alone. Otherwise, copy the original `ddraw.dll` back and delete the override with the same two variables (`reg delete 'HKCU\Software\Wine\DllOverrides' /v ddraw /f`).
 
 ## License
 

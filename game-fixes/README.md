@@ -18,28 +18,28 @@ To get one, open a terminal (Bash and ZSH both work), go to the folder that hold
 
 ```sh
 cd game-fixes/files
-sha512sum ddraw-limiter-1.0.zip
+sha512sum eracer-fixes-1.0.zip
 ```
 
 It prints the fingerprint, then spaces and the file's name:
 
 ```
-5ef51856b052127390349a6a5a5190b1819504825599715677ed5c388aaae555188da9193b36ee037900a5ae0ac4459327fa83465c775683ca2178ed8f2927c4  ddraw-limiter-1.0.zip
+94dc5408c2d0e28fecdeb8af4d3ac9b40199d1026edab2820aacee81b06e4e43fc957626fff5065f8d728f91fb9cbaba29d0646bf7126caf633e9cde2849c487  eracer-fixes-1.0.zip
 ```
 
 Copy only the 128 characters before the spaces. To print just those, add `| cut -d ' ' -f1`:
 
 ```sh
-sha512sum ddraw-limiter-1.0.zip | cut -d ' ' -f1
+sha512sum eracer-fixes-1.0.zip | cut -d ' ' -f1
 ```
 
-`sha512sum` comes with every common Linux distro. If yours doesn't have it, `openssl dgst -sha512 ddraw-limiter-1.0.zip`
+`sha512sum` comes with every common Linux distro. If yours doesn't have it, `openssl dgst -sha512 eracer-fixes-1.0.zip`
 prints the same fingerprint after `= `. Any change to the file changes the fingerprint, so get it again whenever the file
 changes.
 
 ## How the script uses the file
 
-While installing, `zoom-platform-darth.sh` downloads `game-fixes/<game GUID>.ini` from the `main` branch of this repository, for the game being installed **only**! If you get a `404`, or no network error, the install goes on as normal. The script logs everything it does with the file.
+While installing, `zoom-platform-darth.sh` downloads `game-fixes/<game GUID>.ini` from the `main` branch of this repository, for the game being installed **only**! If there is no file for the game (a 404), or the download fails, the install goes on without it. The script logs everything it does with the file.
 
 The commands on this page run the script from a file. To get it:
 
@@ -191,28 +191,18 @@ The three values you will need:
 
 ### Steps
 
-1. Install the game into a new, test folder. Each install folder holds its own Wine prefix, and switching Proton builds on a prefix you care about can upset it.
-2. Go to the [releases page](https://github.com/GloriousEggroll/proton-ge-custom/releases) and download the `.tar.gz` of the version you want to try. If you don't know which one, start with the latest release. If a release has both an `x86_64` and an `aarch64` file, take `x86_64`, which is the one for normal PCs. Unpack it where `umu` looks for Proton builds:
+1. Pick a version on the [releases page](https://github.com/GloriousEggroll/proton-ge-custom/releases) and note its tag, like `GE-Proton11-7`. Install the game into a new folder with `--ge-proton` and that tag. The script downloads the build for you.
 
    ```sh
-   mkdir -p ~/.local/share/Steam/compatibilitytools.d
-   tar -xzf GE-Proton11-7-x86_64.tar.gz -C ~/.local/share/Steam/compatibilitytools.d
+   sh zoom-platform-darth.sh --ge-proton GE-Proton11-7 "Game-Setup.exe" ~/Games/test-GE-Proton11-7
    ```
 
-   This folder is the only place the script looks. A copy installed by a tool into Steam's own folder, or anywhere else, doesn't count.
-3. Start the game on that build. Use the launch script the install made, with `PROTONPATH` set for this one run:
-
-   ```sh
-   PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-7-x86_64" \
-       sh "<install folder>/drive_c/zoom_shortcuts/<launcher name>.sh"
-   ```
-
-   Check the thing that was broken, and play for a while. Only a build you have tried should go into a fix file.
-4. Get the three values from that release's page:
+2. Start the game from the menu, check the thing that was broken, and play for a while. Put a version in a fix file only after you've tried it yourself. If you want to try another version, uninstall this copy first. Otherwise both copies would use the same menu entries.
+3. Get the three values from that release's page:
    - `proton` is the tag in the release's title and address, like `GE-Proton11-7`.
-   - `proton_asset` is the file you downloaded, with its name copied exactly, like `GE-Proton11-7-x86_64.tar.gz`.
-   - `proton_sha512` is in the small file next to it under "Assets" whose name ends in `.sha512sum`. Open it. It holds the 128-character checksum followed by the file name. Copy only the 128 characters. You can also make it yourself from the file you tested with `sha512sum GE-Proton11-7-x86_64.tar.gz`. **The two must match**.
-5. Put the three keys at the top of the fix file:
+   - `proton_asset` is the name of the `.tar.gz` file under "Assets" on that release, copied exactly, like `GE-Proton11-7-x86_64.tar.gz`. The install log shows it on the `GE-Proton: downloading` line.
+   - `proton_sha512` is in the small file next to it under "Assets" whose name ends in `.sha512sum`. Open it. It holds the 128-character checksum followed by the file name. Copy only the 128 characters. You can also make it yourself by downloading that file and running `sha512sum GE-Proton11-7-x86_64.tar.gz`. **The two must match**.
+4. Put the three keys at the top of the fix file:
 
    ```ini
    proton        = GE-Proton11-7
@@ -248,7 +238,7 @@ The three values you will need:
    proton_sha512 = 7db87e97...
    ```
 
-6. Test the whole thing. Delete the build you unpacked in step 2, so the script has to download it, then install the game once more, into another new folder, with `ZOOM_GAME_FIXES_FILE` set. The output should include:
+5. Test the whole thing. Uninstall your test copy and answer yes when it asks about removing the GE-Proton build (SteamOS removes it without asking), so the script has to download it again. Then install the game once more, into another new folder, with `ZOOM_GAME_FIXES_FILE` set. The output should include:
 
    ```
    Game fixes: this game was tested on GE-Proton11-7
@@ -270,7 +260,7 @@ The three values you will need:
   DLC or a reinstall stays on the same build even when the DLC has no file of its own.
 - When the script downloads the build, it leaves a small file called `.zoom-platform-downloaded` inside the folder. A folder that was
   already there (from ProtonUp-Qt, for example) gets none.
-- If the build can't be had (offline, wrong checksum), a new install stops when it was started with arguments (`-i`, `-d`), and asks whether to go on with UMU-Proton when it was started without any. A game that already has a build recorded always stops.
+- If the build can't be had (offline, wrong checksum), a new install stops if you started it with arguments or if you're on SteamOS. Otherwise it asks whether to go on with UMU-Proton. To use UMU-Proton on purpose, add `--umu-proton`. If the game is already installed with a GE-Proton version and the script can't download that version again, it always stops.
 - The keys only matter for a new install. A game that is already installed keeps the Proton it was made with, and the fix file is ignored for it.
 
 ### What happens when you start the game
@@ -286,6 +276,8 @@ Games can end up on different GE-Proton versions, and each one stays on disk aft
 - `uninstall.sh` asks if you want to remove the build too, after you confirmed removing the game. It's a separate question and
   the default is no, so you can remove the game and keep the build.
 - `zoom-platform-darth.sh --remove-unused-proton` lists every unused build (for example the old one after a fix file moved a game to a newer version and you reinstalled it) and asks before removing anything. Add `--yes` (or `-y`) to skip the question, for a script or a cron job.
+
+On SteamOS you won't get these questions. When you run `uninstall.sh`, it removes the game, and it also removes the GE-Proton build if the script downloaded it and no other game is using it. When you run the script with `--remove-unused-proton`, it removes the unused builds without asking you first.
 
 To skip `uninstall.sh`'s questions, pass `-y` (or `--yes`) to remove the game and keep its build, and
 `--remove-unused-proton` to also remove the build. `sh uninstall.sh -y --remove-unused-proton` removes everything, and `--remove-unused-proton` on its own still asks about the game. If another game uses the build, or this script didn't download it, the option won't do anything.
@@ -337,8 +329,8 @@ The last part of the path is the value's name, and everything before it is the k
 Only `HKCU\Software\...` and `HKLM\Software\...` are accepted, with at least one key below `Software`. A 32-bit game
 reads its `HKLM` values from `HKLM\Software\WOW6432Node\...`, so write that path for those.
 
-A few keys are refused because they can start programs or register code: `Run`, `RunOnce`, `Winlogon`, `Classes`,
-`Policies`, `Explorer`, `App Paths`, `AeDebug`, `Command Processor` and `Image File Execution Options`. Under `Wine`, only `DllOverrides` is accepted. This is a best-effort list, since Wine isn't a sandbox. A refused line is skipped with a warning and the others still apply.
+A few keys are refused because they can start programs or register code: `Run`, `RunOnce`, `RunOnceEx`, `RunServices`, `RunServicesOnce`, `Winlogon`, `Classes`,
+`Policies`, `Explorer`, `App Paths`, `AeDebug`, `Command Processor`, `Shell Folders`, `User Shell Folders` and `Image File Execution Options`. You also can't set the `AppInit_DLLs` or `LoadAppInit_DLLs` values. Under `Wine`, only `DllOverrides` is accepted. This is a best-effort list, since Wine isn't a sandbox. A refused line is skipped with a warning and the others still apply.
 
 `wine registry` is the one section name that isn't a launcher, so don't give a launcher that name.
 
@@ -372,7 +364,7 @@ Put the zip in `game-fixes/files/`. The fix file needs its SHA-512, see
 
 #### Examples
 
-- e-Racer's zip is `eracer-fixes-1.0.zip`. It holds the ddraw limiter and [Xidi](https://github.com/samuelgr/Xidi), a gamepad layer. The limiter's source and a script that rebuilds its zip are in `game-fixes/src/ddraw-limiter/`, and the same compiler version gives the same zip.
+- e-Racer's zip is `eracer-fixes-1.0.zip`. It holds the ddraw limiter and [Xidi](https://github.com/samuelgr/Xidi), a gamepad layer. The limiter's source is in `game-fixes/src/ddraw-limiter/`, with a script that rebuilds the limiter's own zip. The same compiler version gives the same zip.
 
 - `ddraw-limiter-1.0.zip` stays in the folder, because scripts released before the bundle still ask for it.
 
@@ -410,11 +402,13 @@ If anything goes wrong, the game keeps ZOOM's files and the install carries on. 
 
 ### Manual revert
 
-Copy `ddraw.dll.orig` over `ddraw.dll` in the game's folder, then remove the overrides, one `reg delete` for each name in the fix file:
+Copy `ddraw.dll.orig` over `ddraw.dll` in the game's folder, then remove the overrides, one `reg delete` for each name in the fix file. Each command has to say which game and which Proton you mean. Replace `<install folder>` with the folder you installed into, and `<version folder>` with the first word in `<install folder>/drive_c/zoom_proton`. If that file isn't there, leave `PROTONPATH` out. If `umu-run` isn't found, use `~/.cache/zoom-platform/umu/umu-run`.
 
 ```sh
-umu-run reg delete 'HKCU\Software\Wine\DllOverrides' /v ddraw /f
-umu-run reg delete 'HKCU\Software\Wine\DllOverrides' /v dinput /f
+WINEPREFIX="<install folder>" PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/<version folder>" GAMEID=zoominstall \
+    umu-run reg delete 'HKCU\Software\Wine\DllOverrides' /v ddraw /f
+WINEPREFIX="<install folder>" PROTONPATH="$HOME/.local/share/Steam/compatibilitytools.d/<version folder>" GAMEID=zoominstall \
+    umu-run reg delete 'HKCU\Software\Wine\DllOverrides' /v dinput /f
 ```
 
 Xidi's files can stay in the folder, since they do nothing without the `dinput` override.
@@ -438,14 +432,14 @@ e-Racer's file, [94c96dc7-8c5a-4c5f-ab44-a5dcf879d539.ini](94c96dc7-8c5a-4c5f-ab
 ## Example: a game that needs both
 
 A made-up game, *Example Quest*. Its ZOOM shortcut starts `Launcher.exe`, which fails under Proton, and its cutscenes only
-work on GE-Proton. Its file is named after its GUID (here a dummy one), `game-fixes/00000000-0000-4000-8000-000000000000.ini`:
+work on one specific GE-Proton version. Its file is named after its GUID (here a dummy one), `game-fixes/00000000-0000-4000-8000-000000000000.ini`:
 
 ```ini
 # Example Quest
 #
 # Launcher.exe starts the game from the wrong folder, so two launchers start it from
-# its own Bin folder instead. The cutscenes only play on GE-Proton, so the game uses
-# the GE-Proton version that was tested.
+# its own Bin folder instead. The cutscenes only work on one specific GE-Proton version,
+# so the game uses the one that was tested.
 
 proton        = GE-Proton11-7
 proton_asset  = GE-Proton11-7-x86_64.tar.gz
@@ -463,7 +457,7 @@ exe      = Bin\ExampleQuest.exe
 workdir  = Bin
 ```
 
-The checksum above is a dummy, so this file would be refused with "doesn't match the checksum". A real file has the 128 characters from the release's `.sha512sum`.
+The checksum above is a dummy, so a download would be refused with "doesn't match its expected checksum". If you already have that build, the script uses it and doesn't check it again. A real file has the 128 characters from the release's `.sha512sum`.
 
 - The `proton*` keys sit above any section, so they apply to the whole game.
 - `[Example Quest (windowed)]` and `[Example Quest (fullscreen)]` are two launchers. Both replace the shortcut called
